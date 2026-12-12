@@ -61,17 +61,39 @@ It shows the preview for 15 seconds and sends no Discord requests.
 /orion stop
 /orion status
 /orion preview
+/orion claim [quest id or name fragment]
 /orion pause <quest id or name fragment>
 /orion resume <quest id or name fragment>
 ```
 
+`/orion claim` clears a captcha or terminal claim error for the named quest (or
+every completed quest) and tries the claim once. The quest stays out of
+automatic claims until you run it.
+
 ## Install
 
-Place the built `orion-quests.wasm` in the client's local plugin directory:
+From the repository root, build and pack the component:
+
+```
+cargo run --release -p plugin-pack -- plugins/orion-quests --out dist
+```
+
+`plugin-pack` builds the plugin workspace with the pinned nightly toolchain
+and `rust-src` (rustup fetches both on the first build), runs binaryen's
+`wasm-opt` (set `WASM_OPT` to its path if it is not on `PATH`), wraps the
+module as a WebAssembly component, and writes `dist/orion-quests.wasm`. Cargo
+alone emits a module the host cannot open, so install the packed file, not the
+build artifact.
+
+On Windows, the local plugin directory is:
 
 ```
 %LOCALAPPDATA%\DiscordPhoenix\sunbird\plugins\orion-quests.wasm
 ```
+
+That path is Windows-only. On other desktop platforms, install the packaged
+file from Sunbird's plugin manager (catalog or a local file), which writes it to
+that platform's plugin directory.
 
 Then enable **OrionQuests** in Sunbird's plugin list and restart the client.
 The plugin requests the `discord-write` and `http` grants; `http` is used only
@@ -85,6 +107,17 @@ authenticated `GET /quests/@me` (upstream has no REST quest-list call), keeps
 the upstream request bodies and cadence, and implements its own reserved-slot
 request pacing/retry layer. The scheduler and UI are rewritten for Sunbird's
 WIT surface.
+
+Every Discord write is bound to the run that queued it: a stop or an account
+switch bumps the generation and the write is dropped instead of sent. The
+achievement flow also pins the account for its whole chain, checking it before
+each request and again after every wait, and it records the pre-flow OAuth
+grants in plugin storage before authorizing. Cleanup attributes new grants by
+comparing the application's grant list before and after the flow, the closest
+attribution the REST surface offers. If a cleanup cannot finish (client exit,
+failed listing, or a failed delete), the record survives the session and the
+plugin retries it on the next load or account switch, with a warning naming the
+application whose grant may remain.
 
 ## Licence
 

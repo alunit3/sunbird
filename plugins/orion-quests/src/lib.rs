@@ -13,7 +13,6 @@ use std::{
 };
 
 use exports::sunbird::plugin::ui_handler;
-
 use sunbird::plugin::{
    commands::{
       Argument,
@@ -52,6 +51,9 @@ mod traffic;
 const SCAN_MS: u64 = 30_000;
 /// Upstream's per-task failure cap.
 const MAX_FAILURES: u32 = 5;
+/// How many terminal beats Discord may fail to confirm before the row settles
+/// as incomplete, so a claim is never sent on a locally advanced clock.
+const TERMINAL_WAITS: u32 = 5;
 /// Upstream's slider ranges: game 1 to 3, video 1 to 4.
 const MAX_GAME_CONCURRENCY: usize = 3;
 const MAX_VIDEO_CONCURRENCY: usize = 4;
@@ -63,6 +65,7 @@ enum Hook {
    Command,
    Tick,
    Panel,
+   Cleanup,
 }
 
 #[derive(sunbird_sdk::Settings)]
@@ -112,7 +115,8 @@ struct Options {
    #[setting(
       key = "achievementBypass",
       title = "Achievement bypass",
-      description = "Use the OAuth and discordsays path for achievement quests that refuse heartbeats",
+      description = "Use the OAuth and discordsays path for achievement quests that refuse \
+                     heartbeats",
       default = false
    )]
    achievement_bypass:  bool,
@@ -134,32 +138,43 @@ struct Options {
 
 #[derive(Clone)]
 struct Active {
-   id:          String,
-   name:        String,
-   key:         String,
-   target:      i64,
-   app_id:      Option<String>,
-   kind:        quest::Kind,
+   id:            String,
+   name:          String,
+   key:           String,
+   target:        i64,
+   app_id:        Option<String>,
+   kind:          quest::Kind,
+   /// Orb reward count, so "Orb quests only" applies to queued work too.
+   orb:           i64,
    /// Whether this quest holds a lane slot for its whole run, as upstream's
    /// scheduler lanes do. Clearing it on pause or stop lets a waiting quest in.
-   started:     bool,
-   progress:    i64,
-   next_due:    u64,
-   last_post:   u64,
-   failures:    u32,
-   done:        bool,
-   completed:   bool,
-   claimed:     bool,
-   sealed:      Option<String>,
-   bypass_tried: bool,
-   note:        String,
+   started:       bool,
+   progress:      i64,
+   next_due:      u64,
+   last_post:     u64,
+   failures:      u32,
+   /// How many terminal beats went out without Discord confirming completion.
+   terminal_wait: u32,
+   done:          bool,
+   completed:     bool,
+   claimed:       bool,
+   /// A captcha or a terminal claim error: automatic claims wait for the user.
+   claim_waiting: bool,
+   /// When a retryable claim failure may be tried again.
+   claim_after:   u64,
+   sealed:        Option<String>,
+   bypass_tried:  bool,
+   note:          String,
 }
 
 thread_local! {
    static RUNNING: Cell<bool> = const { Cell::new(false) };
-   static ACTIVE: RefCell<Vec<Active>> = RefCell::new(Vec::new());
-   static PAUSED: RefCell<Vec<String>> = RefCell::new(Vec::new());
-   static SKIPPED: RefCell<Vec<String>> = RefCell::new(Vec::new());
+   /// Bumped by start, stop, and account switches. A tick keeps the value it
+   /// began with and every write checks it, so a stopped tick cannot send.
+   static GENERATION: Cell<u64> = const { Cell::new(0) };
+   static ACTIVE: RefCell<Vec<Active>> = const { RefCell::new(Vec::new()) };
+   static PAUSED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+   static SKIPPED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
    static STREAM_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
    /// When Discord's enroll route may be tried again, in epoch milliseconds.
    static ENROLL_AFTER: Cell<u64> = const { Cell::new(0) };
@@ -169,9 +184,9 @@ thread_local! {
    static RUNNABLE: Cell<usize> = const { Cell::new(0) };
    static ENROLLED: Cell<usize> = const { Cell::new(0) };
    static CLAIMED: Cell<usize> = const { Cell::new(0) };
-   static COMMAND: RefCell<Option<Command>> = RefCell::new(None);
+   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    /// The status card above the account row, present for the plugin's lifetime.
-   static PANEL: RefCell<Option<UserPanel>> = RefCell::new(None);
+   static PANEL: RefCell<Option<UserPanel>> = const { RefCell::new(None) };
    /// Until when the debug preview keeps the card up, in epoch milliseconds.
    static PREVIEW_UNTIL: Cell<u64> = const { Cell::new(0) };
    /// Whether the card is currently on screen, so idle ticks skip the host.
@@ -180,6 +195,11 @@ thread_local! {
 
 fn log(level: Level, text: &str) {
    write(level, &format!("orion-quests: {text}"));
+}
+
+/// The current run generation, read by the traffic guard.
+pub(crate) fn generation() -> u64 {
+   GENERATION.get()
 }
 
 pub(crate) fn log_info(text: &str) {
@@ -191,11 +211,26 @@ fn jitter(span: u64) -> u64 {
    (now() / 997) % span.max(1)
 }
 
-fn paused(id: &str, name: &str) -> bool {
-   PAUSED.with_borrow(|paused| {
-      paused.iter().any(|item| {
-         item == id || name.to_lowercase().contains(&item.to_lowercase())
-      })
+fn paused(id: &str) -> bool {
+   PAUSED.with_borrow(|paused| paused.iter().any(|item| item == id))
+}
+
+/// Resolves a quest selector to the queued quests it names: an exact id, or a
+/// case-insensitive part of a name. Both pause and resume use this, so a quest
+/// paused by a name fragment can be resumed by its id. `settled` includes rows
+/// that are done, which a manual claim needs.
+fn resolve_quests(selector: &str, settled: bool) -> Vec<(String, String)> {
+   let selector = selector.trim();
+   let needle = selector.to_lowercase();
+   ACTIVE.with_borrow(|active_list| {
+      active_list
+         .iter()
+         .filter(|active| {
+            (settled || !active.done)
+               && (active.id == selector || active.name.to_lowercase().contains(&needle))
+         })
+         .map(|active| (active.id.clone(), active.name.clone()))
+         .collect()
    })
 }
 
@@ -234,6 +269,17 @@ fn store(active: Active) {
    });
 }
 
+/// Stores `active` and releases its lane, for a quest that has to wait on a
+/// setting or on another task instead of holding a slot.
+fn park(active: Active) {
+   ACTIVE.with_borrow_mut(|active_list| {
+      if let Some(slot) = active_list.iter_mut().find(|item| item.id == active.id) {
+         *slot = active;
+         slot.started = false;
+      }
+   });
+}
+
 fn done(id: &str, note: &str, completed: bool) {
    ACTIVE.with_borrow_mut(|active_list| {
       if let Some(active) = active_list.iter_mut().find(|item| item.id == id) {
@@ -248,7 +294,10 @@ fn status_text() -> String {
    let running = RUNNING.get();
    let scanned = SCANNED.get();
    let mut lines = vec![
-      format!("OrionQuests is {}", if running { "running" } else { "stopped" }),
+      format!(
+         "OrionQuests is {}",
+         if running { "running" } else { "stopped" }
+      ),
       format!(
          "{scanned} quests in the last scan ({} with tasks, {} runnable, {} enrolled)",
          WITH_TASKS.get(),
@@ -263,7 +312,7 @@ fn status_text() -> String {
       for active in active_list {
          let state = if active.done {
             active.note.clone()
-         } else if paused(&active.id, &active.name) {
+         } else if paused(&active.id) {
             "paused".to_owned()
          } else {
             format!("{} of {}", active.progress, active.target)
@@ -273,7 +322,18 @@ fn status_text() -> String {
    });
    let paused = PAUSED.with_borrow(|paused| paused.clone());
    if !paused.is_empty() {
-      lines.push(format!("Paused: {}", paused.join(", ")));
+      let names = paused
+         .iter()
+         .map(|id| {
+            ACTIVE.with_borrow(|active_list| {
+               active_list
+                  .iter()
+                  .find(|active| &active.id == id)
+                  .map_or_else(|| id.clone(), |active| active.name.clone())
+            })
+         })
+         .collect::<Vec<_>>();
+      lines.push(format!("Paused: {}", names.join(", ")));
    }
    lines.join("\n")
 }
@@ -282,7 +342,9 @@ fn percent(progress: i64, target: i64) -> i64 {
    if target <= 0 {
       100
    } else {
-      (progress.clamp(0, target) * 100 / target).clamp(0, 100)
+      let clamped = i128::from(progress.clamp(0, target));
+      let pct = clamped * 100 / i128::from(target);
+      i64::try_from(pct).unwrap_or(100)
    }
 }
 
@@ -319,7 +381,7 @@ fn panel_view() -> Panel {
             settled += 1;
             continue;
          }
-         if paused(&active.id, &active.name) {
+         if paused(&active.id) {
             paused_count += 1;
             continue;
          }
@@ -350,15 +412,17 @@ fn panel_view() -> Panel {
       image: None,
       title: "OrionQuests running".to_owned(),
       subtitle,
-      progress: (total > 0).then(|| PanelProgress {
-         value: settled as f32 / total as f32,
-         start: format!("{settled} done"),
-         end: format!("{total} quests"),
+      progress: (total > 0).then(|| {
+         PanelProgress {
+            value: settled as f32 / total as f32,
+            start: format!("{settled} done"),
+            end:   format!("{total} quests"),
+         }
       }),
       buttons: vec![PanelButton {
-         tag: Hook::Panel.into(),
-         label: "Stop".to_owned(),
-         icon: None,
+         tag:    Hook::Panel.into(),
+         label:  "Stop".to_owned(),
+         icon:   None,
          active: false,
       }],
    }
@@ -396,12 +460,15 @@ fn draw_panel() {
 }
 
 fn start() {
+   GENERATION.set(GENERATION.get().wrapping_add(1));
    RUNNING.set(true);
    PREVIEW_UNTIL.set(0);
+   defer(Hook::Cleanup.into(), 0);
    draw_panel();
 }
 
 fn stop() {
+   GENERATION.set(GENERATION.get().wrapping_add(1));
    RUNNING.set(false);
    PREVIEW_UNTIL.set(0);
    ACTIVE.with_borrow_mut(|active_list| {
@@ -412,20 +479,48 @@ fn stop() {
    draw_panel();
 }
 
-async fn refresh() -> Result<(), String> {
+/// Drops everything derived from the previous account. The host keeps the
+/// session and sends `account_switched` instead of a fresh load, so a queued
+/// completion from the old account must not be claimed with the new one.
+fn reset_for_account() {
+   GENERATION.set(GENERATION.get().wrapping_add(1));
+   RUNNING.set(false);
+   PREVIEW_UNTIL.set(0);
+   ACTIVE.with_borrow_mut(Vec::clear);
+   PAUSED.with_borrow_mut(Vec::clear);
+   SKIPPED.with_borrow_mut(Vec::clear);
+   STREAM_KEY.with_borrow_mut(|key| *key = None);
+   ENROLL_AFTER.set(0);
+   LAST_SCAN.set(0);
+   SCANNED.set(0);
+   WITH_TASKS.set(0);
+   RUNNABLE.set(0);
+   ENROLLED.set(0);
+   CLAIMED.set(0);
+   achievement::reset_busy();
+   draw_panel();
+   log(
+      Level::Info,
+      "account changed, cleared quest state; run /orion start to resume",
+   );
+}
+
+async fn refresh(run: u64) -> Result<(), String> {
    let quests = quest::fetch().await?;
+   if generation() != run {
+      return Ok(());
+   }
    let options = Options::load();
    let stamp = now();
    SCANNED.set(quests.len());
    LAST_SCAN.set(stamp);
-   let mut active_list = ACTIVE.with_borrow(|active| active.clone());
-   active_list.retain(|item| item.done || quests.iter().any(|quest| quest.id == item.id));
 
    let mut with_tasks = 0usize;
    let mut runnable = 0usize;
    let mut enrolled_count = 0usize;
    let mut claimed_count = 0usize;
-   for (index, quest) in quests.iter().enumerate() {
+   let mut ready = Vec::new();
+   for quest in &quests {
       if !quest.tasks.is_empty() {
          with_tasks += 1;
       }
@@ -435,46 +530,25 @@ async fn refresh() -> Result<(), String> {
       if quest.claimed {
          claimed_count += 1;
       }
-      if quest.claimed || skipped(&quest.id) || paused(&quest.id, &quest.name) {
+      if quest.claimed || skipped(&quest.id) || paused(&quest.id) {
          continue;
       }
       let Some(task) = quest::pick(quest) else {
          continue;
       };
-      runnable += 1;
       if options.orb_quests_only && quest.orb <= 0 {
          continue;
       }
-      if matches!(task.kind, quest::Kind::Game | quest::Kind::Stream) {
-         let note = "needs game presence, which this plugin cannot send";
-         if let Some(active) = active_list.iter_mut().find(|item| item.id == quest.id) {
-            if !active.done {
-               active.note = note.to_owned();
-            }
-         } else {
-            active_list.push(Active {
-               id: quest.id.clone(),
-               name: quest.name.clone(),
-               key: task.key,
-               target: task.target,
-               app_id: task.app_id,
-               kind: task.kind,
-               started: false,
-               progress: 0,
-               next_due: u64::MAX,
-               last_post: stamp,
-               failures: 0,
-               done: false,
-               completed: false,
-               claimed: false,
-               sealed: quest.sealed.clone(),
-               bypass_tried: false,
-               note: note.to_owned(),
-            });
-         }
+      // A console or in-game task has no automatable path. Keep a row so
+      // `/orion status` names the reason, but never enroll it.
+      if matches!(
+         task.kind,
+         quest::Kind::Game | quest::Kind::Stream | quest::Kind::Unsupported
+      ) {
+         ready.push(quest.id.clone());
          continue;
       }
-
+      runnable += 1;
       let mut enrolled = quest.enrolled;
       if !enrolled && options.auto_enroll {
          // Discord's enroll route is one shared bucket. A 429 answers for every
@@ -483,7 +557,14 @@ async fn refresh() -> Result<(), String> {
          if now() < ENROLL_AFTER.get() {
             continue;
          }
-         match quest::enroll(quest, options.verbose).await {
+         if generation() != run {
+            return Ok(());
+         }
+         let answer = quest::enroll(quest, options.verbose, run).await;
+         if generation() != run {
+            return Ok(());
+         }
+         match answer {
             Ok(response) if (200..300).contains(&response.status) => enrolled = true,
             Ok(response) if matches!(response.status, 403 | 404 | 410) => {
                SKIPPED.with_borrow_mut(|skipped| skipped.push(quest.id.clone()));
@@ -511,24 +592,95 @@ async fn refresh() -> Result<(), String> {
             Err(err) => log(Level::Warn, &format!("enroll {}: {err}", quest.name)),
          }
       }
-      if !enrolled {
-         continue;
+      if enrolled {
+         ready.push(quest.id.clone());
       }
+   }
 
-      let progress = progress_of(quest, &task.key);
-      if let Some(active) = active_list.iter_mut().find(|item| item.id == quest.id) {
-         active.name = quest.name.clone();
-         active.key = task.key.clone();
-         active.target = task.target;
-         active.app_id = task.app_id.clone();
-         active.kind = task.kind;
-         active.progress = active.progress.max(progress);
-         if quest.completed {
-            active.done = true;
-            active.completed = true;
-            active.note = "completed".to_owned();
+   ACTIVE.with_borrow_mut(|active_list| {
+      // A settled row is history, not state: drop it once the quest leaves the
+      // list, unless a claim is still pending.
+      active_list.retain(|item| {
+         quests.iter().any(|quest| quest.id == item.id)
+            || (options.try_to_claim_reward
+               && item.done
+               && item.completed
+               && !item.claimed
+               && !item.claim_waiting)
+      });
+      for (index, quest) in quests.iter().enumerate() {
+         let task = quest::pick(quest);
+         let progress = task
+            .as_ref()
+            .map_or(0, |task| progress_of(quest, &task.key));
+         let blocked = task.as_ref().and_then(|task| {
+            match task.kind {
+               quest::Kind::Game | quest::Kind::Stream => {
+                  Some("needs game presence, which this plugin cannot send")
+               },
+               quest::Kind::Unsupported => Some("this task type has no automatable path"),
+               _ => None,
+            }
+         });
+         if let Some(position) = active_list.iter().position(|item| item.id == quest.id) {
+            let active = &mut active_list[position];
+            // Update facts only. `started` belongs to the live scheduler, so a
+            // pause or stop that ran during the scan is never undone here.
+            active.name = quest.name.clone();
+            active.orb = quest.orb;
+            if options.orb_quests_only && quest.orb <= 0 && !active.done {
+               // Turning Orb-only on parks queued non-Orb work instead of
+               // letting it keep a lane or a pending claim.
+               active.started = false;
+               active.note = "not an Orb quest".to_owned();
+            }
+            if let Some(task) = &task {
+               active.key = task.key.clone();
+               active.target = task.target;
+               active.app_id = task.app_id.clone();
+               active.kind = task.kind;
+               active.progress = active.progress.max(progress);
+            }
+            if quest.sealed.is_some() {
+               active.sealed = quest.sealed.clone();
+            }
+            if quest.completed {
+               if !active.completed && !active.claimed {
+                  active.note = "completed".to_owned();
+               }
+               active.completed = true;
+               active.done = true;
+            }
+            if quest.claimed {
+               active.claimed = true;
+               active.claim_waiting = false;
+               active.claim_after = 0;
+               active.note = "claimed".to_owned();
+            }
+            if let Some(reason) = blocked
+               && !active.completed
+            {
+               active.done = true;
+               active.note = reason.to_owned();
+            }
+            continue;
          }
-      } else {
+         if quest.claimed || !ready.contains(&quest.id) {
+            continue;
+         }
+         let Some(task) = task else {
+            continue;
+         };
+         if options.orb_quests_only && quest.orb <= 0 {
+            continue;
+         }
+         let note = if quest.completed {
+            "completed".to_owned()
+         } else if let Some(reason) = blocked {
+            reason.to_owned()
+         } else {
+            String::new()
+         };
          active_list.push(Active {
             id: quest.id.clone(),
             name: quest.name.clone(),
@@ -536,25 +688,28 @@ async fn refresh() -> Result<(), String> {
             target: task.target,
             app_id: task.app_id,
             kind: task.kind,
+            orb: quest.orb,
             started: false,
             progress,
-            next_due: stamp + 1_500 + (index as u64 % 3) * 1_200,
+            next_due: if quest.completed || blocked.is_some() {
+               u64::MAX
+            } else {
+               stamp + 1_500 + (index as u64 % 3) * 1_200
+            },
             last_post: stamp,
             failures: 0,
-            done: quest.completed,
+            terminal_wait: 0,
+            done: quest.completed || blocked.is_some(),
             completed: quest.completed,
             claimed: quest.claimed,
+            claim_waiting: false,
+            claim_after: 0,
             sealed: quest.sealed.clone(),
             bypass_tried: false,
-            note: if quest.completed {
-               "completed".to_owned()
-            } else {
-               String::new()
-            },
+            note,
          });
       }
-   }
-   ACTIVE.set(active_list);
+   });
    WITH_TASKS.set(with_tasks);
    RUNNABLE.set(runnable);
    ENROLLED.set(enrolled_count);
@@ -563,48 +718,68 @@ async fn refresh() -> Result<(), String> {
    log(
       Level::Info,
       &format!(
-         "scan: {} quests, {with_tasks} with tasks, {runnable} runnable, \
-          {enrolled_count} enrolled, {claimed_count} claimed, {queued} queued",
+         "scan: {} quests, {with_tasks} with tasks, {runnable} runnable, {enrolled_count} \
+          enrolled, {claimed_count} claimed, {queued} queued",
          quests.len()
       ),
    );
-   if with_tasks == 0 && !quests.is_empty() {
-      if let Some(sample) = quest::first_config() {
-         log(Level::Warn, &format!("scan sample: {sample}"));
-      }
+   if with_tasks == 0
+      && !quests.is_empty()
+      && let Some(sample) = quest::first_config()
+   {
+      log(Level::Warn, &format!("scan sample: {sample}"));
    }
    Ok(())
 }
 
-async fn claim_done() {
-   if !Options::load().try_to_claim_reward {
+async fn claim_done(run: u64, force: bool, only: Option<Vec<String>>) {
+   let options = Options::load();
+   if !force && !options.try_to_claim_reward {
       return;
    }
+   let stamp = now();
    let pending = ACTIVE.with_borrow(|active_list| {
       active_list
          .iter()
-         .filter(|item| item.done && item.completed && !item.claimed)
+         .filter(|item| {
+            item.done
+               && item.completed
+               && !item.claimed
+               && !item.claim_waiting
+               && item.claim_after <= stamp
+               && only.as_ref().is_none_or(|ids| ids.contains(&item.id))
+               && (force || !options.orb_quests_only || item.orb > 0)
+         })
          .cloned()
          .collect::<Vec<_>>()
    });
    for active in pending {
+      if generation() != run {
+         return;
+      }
       let quest = quest::Quest {
-         id: active.id.clone(),
-         name: active.name.clone(),
-         app_id: active.app_id.clone(),
-         enrolled: true,
+         id:        active.id.clone(),
+         name:      active.name.clone(),
+         app_id:    active.app_id.clone(),
+         enrolled:  true,
          completed: true,
-         claimed: false,
-         orb: 0,
-         tasks: Vec::new(),
-         progress: Vec::new(),
-         sealed: active.sealed.clone(),
+         claimed:   false,
+         orb:       active.orb,
+         tasks:     Vec::new(),
+         progress:  Vec::new(),
+         sealed:    active.sealed.clone(),
       };
-      match quest::claim(&quest).await {
+      let answer = quest::claim(&quest, run).await;
+      if generation() != run {
+         return;
+      }
+      match answer {
          Ok(claim) if claim.claimed => {
             ACTIVE.with_borrow_mut(|active_list| {
                if let Some(item) = active_list.iter_mut().find(|item| item.id == active.id) {
                   item.claimed = true;
+                  item.claim_waiting = false;
+                  item.claim_after = 0;
                   item.note = "claimed".to_owned();
                }
             });
@@ -613,85 +788,216 @@ async fn claim_done() {
             }
          },
          Ok(claim) if claim.captcha => {
-            done(&active.id, "claim needs a captcha", true);
-         },
-         Ok(claim) => {
-            done(
+            set_claim(
                &active.id,
-               claim.message.as_deref().unwrap_or("claim failed"),
                true,
+               0,
+               "claim needs a captcha; solve it in Discord or run /orion claim",
             );
          },
-         Err(err) => done(&active.id, &err, true),
+         Ok(claim) if matches!(claim.status, 408 | 429 | 500 | 502 | 503 | 504) => {
+            set_claim(
+               &active.id,
+               false,
+               stamp + 60_000,
+               claim
+                  .message
+                  .as_deref()
+                  .unwrap_or("claim failed, retrying shortly"),
+            );
+         },
+         Ok(claim) => {
+            set_claim(
+               &active.id,
+               true,
+               0,
+               claim.message.as_deref().unwrap_or("claim failed"),
+            )
+         },
+         Err(err) => set_claim(&active.id, false, stamp + 60_000, &err),
       }
    }
+}
+
+/// Parks a claim until the user acts, or until `after` for a retryable error.
+fn set_claim(id: &str, waiting: bool, after: u64, note: &str) {
+   ACTIVE.with_borrow_mut(|active_list| {
+      if let Some(item) = active_list.iter_mut().find(|item| item.id == id) {
+         item.claim_waiting = waiting;
+         item.claim_after = after;
+         item.note = note.to_owned();
+      }
+   });
 }
 
 /// A rejected achievement heartbeat, or no channel to build a stream key
 /// from, means Discord will not credit beats: upstream falls through to the
 /// OAuth bypass instead of counting a failure.
-async fn achievement_fallback(active: &Active, bypass: bool, reason: &str) {
+async fn achievement_fallback(active: &Active, bypass: bool, reason: &str, run: u64) {
    if !bypass {
-      // Leave the quest queued instead of dropping it: enabling the setting
-      // mid-run must let a later tick try the bypass.
+      // Leave the quest queued instead of dropping it, but without a lane:
+      // otherwise it blocks every activity quest behind it at the default
+      // game concurrency of one.
       let mut next = active.clone();
       next.next_due = now() + 60_000;
       next.note = format!("{reason}; enable the achievement bypass");
-      store(next);
+      park(next);
       return;
    }
    if active.bypass_tried {
       done(&active.id, "the achievement bypass failed before", false);
       return;
    }
-   let mut next = active.clone();
-   next.bypass_tried = true;
-   store(next);
+   if achievement::busy() {
+      let mut next = active.clone();
+      next.next_due = now() + 15_000;
+      next.note = "waiting for another achievement bypass to finish".to_owned();
+      park(next);
+      return;
+   }
    let Some(app_id) = active.app_id.clone() else {
       done(&active.id, "achievement quest has no application", false);
       return;
    };
-   match achievement::bypass(&active.id, &app_id, active.target).await {
+   let mut next = active.clone();
+   next.bypass_tried = true;
+   store(next);
+   match achievement::bypass(&active.id, &app_id, active.target, run).await {
       Ok(()) => {
-         done(&active.id, &format!("achievement bypassed ({})", active.name), true);
+         done(
+            &active.id,
+            &format!("achievement bypassed ({})", active.name),
+            true,
+         );
          if Options::load().notify {
             toast(&format!("OrionQuests completed {}", active.name));
          }
       },
-      Err(err) => done(&active.id, &err, false),
+      Err(achievement::BypassError::Busy) => {
+         let mut next = active.clone();
+         next.bypass_tried = false;
+         next.next_due = now() + 15_000;
+         next.note = "waiting for another achievement bypass to finish".to_owned();
+         park(next);
+      },
+      Err(achievement::BypassError::Failed(err)) => {
+         if generation() != run {
+            // The flow was abandoned by a stop or account switch, not by a
+            // real failure; let a later run try again.
+            ACTIVE.with_borrow_mut(|active_list| {
+               if let Some(item) = active_list.iter_mut().find(|item| item.id == active.id) {
+                  item.bypass_tried = false;
+               }
+            });
+            return;
+         }
+         done(&active.id, &err, false);
+      },
    }
 }
 
-async fn process(index: usize, stamp: u64) {
+/// Marks a quest complete from a server response or a confirming scan.
+fn settle(active: &mut Active, notify: bool) {
+   active.done = true;
+   active.completed = true;
+   active.note = "completed".to_owned();
+   active.terminal_wait = 0;
+   if notify {
+      toast(&format!("OrionQuests completed {}", active.name));
+   }
+}
+
+/// Applies one successful heartbeat. Completion comes only from Discord's
+/// `completed` signal or from a server-reported value at the target, never
+/// from the locally advanced clock.
+fn beat(active: &Active, stamp: u64, progress: &quest::Progress, notify: bool) -> Active {
+   let mut next = active.clone();
+   next.last_post = stamp;
+   next.next_due = stamp + 19_000 + jitter(3_000);
+   let credited = progress.value;
+   if let Some(value) = credited {
+      next.progress = next.progress.max(value);
+      next.failures = 0;
+   } else {
+      next.failures += 1;
+   }
+   if progress.completed || credited.is_some_and(|value| value >= next.target) {
+      settle(&mut next, notify);
+   } else if next.progress >= next.target {
+      next.terminal_wait = next.terminal_wait.saturating_add(1);
+      next.next_due = stamp + 6_000;
+      next.note = "waiting for Discord to confirm completion".to_owned();
+      if next.terminal_wait > TERMINAL_WAITS {
+         next.done = true;
+         next.note = "Discord did not confirm completion".to_owned();
+      }
+   } else if next.failures >= MAX_FAILURES {
+      next.done = true;
+      next.note = "Discord stopped crediting heartbeats".to_owned();
+   } else {
+      next.note.clear();
+   }
+   next
+}
+
+/// A failed terminal beat leaves the quest unconfirmed; retry briefly so a
+/// scan can settle it, then give up instead of claiming on a guess.
+fn beat_failed(active: &Active, stamp: u64, reason: &str) -> Active {
+   let mut next = active.clone();
+   next.failures += 1;
+   next.next_due = stamp + 6_000;
+   next.note = format!("{reason}; waiting for Discord to confirm completion");
+   if next.failures >= MAX_FAILURES {
+      next.done = true;
+      next.note = format!("gave up waiting for completion: {reason}");
+   }
+   next
+}
+
+async fn process(index: usize, stamp: u64, run: u64) {
    let Some(active) = ACTIVE.with_borrow(|active_list| active_list.get(index).cloned()) else {
       return;
    };
-   if active.done || active.next_due > stamp || paused(&active.id, &active.name) {
+   if active.done || active.next_due > stamp || paused(&active.id) {
       return;
    }
    let options = Options::load();
+   if options.orb_quests_only && active.orb <= 0 {
+      return;
+   }
    match active.kind {
       quest::Kind::Video => {
          let timestamp = (active.progress as f64
             + (stamp.saturating_sub(active.last_post) as f64) / 1000.0)
             .min(active.target as f64);
          if options.verbose {
-            log(Level::Info, &format!("video {} at {timestamp:.1}s", active.name));
+            log(
+               Level::Info,
+               &format!("video {} at {timestamp:.1}s", active.name),
+            );
          }
-         match quest::video(&active.id, &active.key, timestamp).await {
+         let answer = quest::video(&active.id, &active.key, timestamp, run).await;
+         if generation() != run {
+            return;
+         }
+         match answer {
             Ok(progress) if (200..300).contains(&progress.status) => {
                let mut next = active.clone();
-               next.progress = progress.value.unwrap_or(timestamp as i64);
                next.last_post = stamp;
-               next.failures = 0;
                next.next_due = stamp + 7_000 + jitter(2_500);
-               if progress.completed || next.progress >= next.target {
+               let credited = progress.value;
+               if let Some(value) = credited {
+                  next.progress = next.progress.max(value);
+                  next.failures = 0;
+               } else {
+                  next.failures += 1;
+                  next.note = "Discord did not credit this video update".to_owned();
+               }
+               if progress.completed || credited.is_some_and(|value| value >= next.target) {
+                  settle(&mut next, options.notify);
+               } else if next.failures >= MAX_FAILURES {
                   next.done = true;
-                  next.completed = true;
-                  next.note = "completed".to_owned();
-                  if options.notify {
-                     toast(&format!("OrionQuests completed {}", next.name));
-                  }
+                  next.note = "Discord did not confirm video progress".to_owned();
                }
                store(next);
             },
@@ -700,7 +1006,11 @@ async fn process(index: usize, stamp: u64) {
          }
       },
       quest::Kind::Activity => {
-         let stream_key = match cached_stream_key().await {
+         let answer = cached_stream_key().await;
+         if generation() != run {
+            return;
+         }
+         let stream_key = match answer {
             Ok(key) => key,
             Err(err) => {
                fail(active, stamp, &err);
@@ -709,143 +1019,118 @@ async fn process(index: usize, stamp: u64) {
          };
          let terminal = active.progress >= active.target;
          if options.verbose {
-            log(Level::Info, &format!("heartbeat {} ({terminal})", active.name));
+            log(
+               Level::Info,
+               &format!("heartbeat {} ({terminal})", active.name),
+            );
          }
-         match quest::heartbeat(
+         let answer = quest::heartbeat(
             &active.id,
             &active.key,
             &stream_key,
             active.app_id.as_deref(),
             terminal,
+            run,
          )
-         .await
-         {
+         .await;
+         if generation() != run {
+            return;
+         }
+         match answer {
             Ok(progress) if (200..300).contains(&progress.status) => {
-               let mut next = active.clone();
-               next.last_post = stamp;
-               next.next_due = stamp + 19_000 + jitter(3_000);
-               match progress.value {
-                  Some(value) => {
-                     next.progress = next.progress.max(value);
-                     next.failures = 0;
-                  },
-                  None => next.failures += 1,
-               }
-               if terminal {
-                  next.done = true;
-                  next.completed = true;
-                  next.note = "completed".to_owned();
-                  if options.notify {
-                     toast(&format!("OrionQuests completed {}", next.name));
-                  }
-               } else if next.progress >= next.target {
-                  // Discord expects one last beat marked terminal after the
-                  // target is reached.
-                  next.next_due = stamp + 500;
-                  next.note = "sending the terminal beat".to_owned();
-               } else if next.failures >= MAX_FAILURES {
-                  next.done = true;
-                  next.note = "Discord stopped crediting heartbeats".to_owned();
-               }
-               store(next);
+               store(beat(&active, stamp, &progress, options.notify));
             },
-            Ok(progress) => fail(active, stamp, &format!("heartbeat HTTP {}", progress.status)),
-            Err(err) => fail(active, stamp, &err),
+            Ok(progress) => {
+               if terminal {
+                  store(beat_failed(
+                     &active,
+                     stamp,
+                     &format!("terminal heartbeat HTTP {}", progress.status),
+                  ));
+               } else {
+                  fail(
+                     active,
+                     stamp,
+                     &format!("heartbeat HTTP {}", progress.status),
+                  );
+               }
+            },
+            Err(err) => {
+               if terminal {
+                  store(beat_failed(&active, stamp, &err));
+               } else {
+                  fail(active, stamp, &err);
+               }
+            },
          }
       },
       quest::Kind::Achievement => {
-         let stream_key = match cached_stream_key().await {
+         let answer = cached_stream_key().await;
+         if generation() != run {
+            return;
+         }
+         let stream_key = match answer {
             Ok(key) => key,
             Err(err) => {
-               achievement_fallback(&active, options.achievement_bypass, &err).await;
+               achievement_fallback(&active, options.achievement_bypass, &err, run).await;
                return;
             },
          };
          let terminal = active.progress >= active.target;
-         match quest::heartbeat(
+         let answer = quest::heartbeat(
             &active.id,
             &active.key,
             &stream_key,
             active.app_id.as_deref(),
             terminal,
+            run,
          )
-         .await
-         {
+         .await;
+         if generation() != run {
+            return;
+         }
+         match answer {
             Ok(progress) if (200..300).contains(&progress.status) => {
-               let mut next = active.clone();
-               next.last_post = stamp;
-               next.next_due = stamp + 19_000 + jitter(3_000);
-               match progress.value {
-                  Some(value) => {
-                     next.progress = next.progress.max(value);
-                     next.failures = 0;
-                  },
-                  None => next.failures += 1,
+               let next = beat(&active, stamp, &progress, options.notify);
+               // A target reached but unconfirmed waits for Discord; a task
+               // that never credited a heartbeat has no terminal beat to send,
+               // so only that case falls through to the bypass.
+               if next.done && !next.completed && next.progress < next.target {
+                  achievement_fallback(&active, options.achievement_bypass, &next.note, run).await;
+               } else {
+                  store(next);
                }
-               if terminal {
-                  next.done = true;
-                  next.completed = true;
-                  next.note = "completed".to_owned();
-                  if options.notify {
-                     toast(&format!("OrionQuests completed {}", next.name));
-                  }
-               } else if next.progress >= next.target {
-                  // Discord expects one last beat marked terminal after the
-                  // target is reached.
-                  next.next_due = stamp + 500;
-                  next.note = "sending the terminal beat".to_owned();
-               } else if next.failures >= MAX_FAILURES {
-                  // Upstream treats exhausted heartbeat retries as a reason to
-                  // try the Discord Says path, not as a dead quest.
-                  achievement_fallback(
-                     &active,
-                     options.achievement_bypass,
-                     "heartbeat credited nothing",
-                  )
-                  .await;
-                  return;
-               }
-               store(next);
             },
             Ok(progress) => {
                if terminal {
-                  // The target was already credited. Upstream ignores a failed
-                  // terminal beat and completes locally instead of falling
-                  // into the OAuth path.
-                  let mut next = active.clone();
-                  next.done = true;
-                  next.completed = true;
-                  next.note = "completed".to_owned();
-                  if options.notify {
-                     toast(&format!("OrionQuests completed {}", next.name));
-                  }
-                  store(next);
-                  return;
-               }
-               let routing = matches!(progress.status, 400 | 403 | 404 | 409 | 410);
-               if routing || active.failures + 1 >= MAX_FAILURES {
+                  store(beat_failed(
+                     &active,
+                     stamp,
+                     &format!("heartbeat HTTP {}", progress.status),
+                  ));
+               } else if matches!(progress.status, 400 | 403 | 404 | 409 | 410)
+                  || active.failures + 1 >= MAX_FAILURES
+               {
                   achievement_fallback(
                      &active,
                      options.achievement_bypass,
                      &format!("heartbeat HTTP {}", progress.status),
+                     run,
                   )
                   .await;
                } else {
-                  fail(active, stamp, &format!("heartbeat HTTP {}", progress.status));
+                  fail(
+                     active,
+                     stamp,
+                     &format!("heartbeat HTTP {}", progress.status),
+                  );
                }
             },
             Err(err) => {
                if terminal {
-                  let mut next = active.clone();
-                  next.done = true;
-                  next.completed = true;
-                  next.note = "completed".to_owned();
-                  if options.notify {
-                     toast(&format!("OrionQuests completed {}", next.name));
-                  }
-                  store(next);
+                  store(beat_failed(&active, stamp, &err));
                } else if active.failures + 1 >= MAX_FAILURES {
-                  achievement_fallback(&active, options.achievement_bypass, &err).await;
+                  achievement_fallback(&active, options.achievement_bypass, &err, run).await;
                } else {
                   fail(active, stamp, &err);
                }
@@ -906,15 +1191,21 @@ fn lane_limit(value: f64, cap: usize) -> usize {
    }
 }
 
-async fn tick() {
+async fn tick(run: u64) {
    let stamp = now();
    if stamp.saturating_sub(LAST_SCAN.get()) >= SCAN_MS {
-      if let Err(err) = refresh().await {
+      if let Err(err) = refresh(run).await {
          log(Level::Warn, &format!("scan: {err}"));
          LAST_SCAN.set(stamp);
       }
+      if generation() != run {
+         return;
+      }
    }
-   claim_done().await;
+   claim_done(run, false, None).await;
+   if generation() != run {
+      return;
+   }
    let options = Options::load();
    let video_limit = lane_limit(options.video_concurrency, MAX_VIDEO_CONCURRENCY);
    let game_limit = lane_limit(options.game_concurrency, MAX_GAME_CONCURRENCY);
@@ -928,7 +1219,8 @@ async fn tick() {
       for active in active_list.iter() {
          if active.done
             || !active.started
-            || paused(&active.id, &active.name)
+            || paused(&active.id)
+            || (options.orb_quests_only && active.orb <= 0)
             || matches!(
                active.kind,
                quest::Kind::Game | quest::Kind::Stream | quest::Kind::Unsupported
@@ -947,7 +1239,8 @@ async fn tick() {
       for (index, active) in active_list.iter_mut().enumerate() {
          if active.done
             || active.next_due > stamp
-            || paused(&active.id, &active.name)
+            || paused(&active.id)
+            || (options.orb_quests_only && active.orb <= 0)
             || matches!(
                active.kind,
                quest::Kind::Game | quest::Kind::Stream | quest::Kind::Unsupported
@@ -967,7 +1260,7 @@ async fn tick() {
             *free -= 1;
             active.started = true;
          }
-         jobs.push(Box::pin(process(index, stamp)));
+         jobs.push(Box::pin(process(index, stamp, run)));
       }
    });
    join_all(jobs).await;
@@ -994,13 +1287,14 @@ impl Plugin for OrionQuests {
          &[
             Parameter {
                name:        "action".to_owned(),
-               description: "start, stop, status, preview, debug, pause, or resume".to_owned(),
+               description: "start, stop, status, preview, debug, claim, pause, or resume"
+                  .to_owned(),
                kind:        ParameterKind::Text,
                required:    true,
             },
             Parameter {
                name:        "quest".to_owned(),
-               description: "Quest id or part of its name, for pause and resume".to_owned(),
+               description: "Quest id or part of its name, for claim, pause, and resume".to_owned(),
                kind:        ParameterKind::Text,
                required:    false,
             },
@@ -1013,32 +1307,47 @@ impl Plugin for OrionQuests {
             PANEL.with_borrow_mut(|slot| *slot = Some(panel));
             log(Level::Info, "status panel ready");
          },
-         Err(err) => log(
-            Level::Warn,
-            &format!("no status panel on this build: {}", err.name()),
-         ),
+         Err(err) => {
+            log(
+               Level::Warn,
+               &format!("no status panel on this build: {}", err.name()),
+            )
+         },
       }
       let options = Options::load();
       if options.auto_start {
          start();
       }
       // The loop is deferred once per session, so start and stop only flip
-      // RUNNING and a reload is the way to replace a loop that trapped.
+      // RUNNING and a reload is the way to replace a loop that trapped. Pending
+      // OAuth cleanups also run at load, even with the engine stopped.
       defer(Hook::Tick.into(), 0);
+      defer(Hook::Cleanup.into(), 0);
       Ok(())
    }
 
    async fn deferred(tag: Hook, _id: u64) {
+      if tag == Hook::Cleanup {
+         achievement::retry_pending().await;
+         return;
+      }
       if tag != Hook::Tick {
          return;
       }
       loop {
          sleep(1_000).await;
          if RUNNING.get() {
-            tick().await;
+            tick(generation()).await;
          }
          draw_panel();
       }
+   }
+
+   /// Desktop keeps every account connected, so a switch sends no READY. Any
+   /// queued or in-flight work belongs to the account that left.
+   async fn account_switched(_user: u64) {
+      reset_for_account();
+      achievement::retry_pending().await;
    }
 
    async fn command_with(tag: Hook, arguments: Vec<Argument>, _place: Place) -> Outcome {
@@ -1065,59 +1374,119 @@ impl Plugin for OrionQuests {
          },
          "status" => Outcome::Reply(status_text()),
          "preview" => {
+            if PANEL.with_borrow(Option::is_none) {
+               return Outcome::Reply("Status card is unavailable on this build".to_owned());
+            }
             PREVIEW_UNTIL.set(now() + 15_000);
             draw_panel();
             Outcome::Reply("Status card previewed for 15 seconds".to_owned())
          },
-         "debug" => match quest::snapshot().await {
-            Ok(snapshot) => Outcome::Reply(format!(
-               "scanned {}, tasks {}, runnable {}, enrolled {}, claimed {}, orb {}\n{}",
-               snapshot.scanned,
-               snapshot.with_tasks,
-               snapshot.runnable,
-               snapshot.enrolled,
-               snapshot.claimed,
-               snapshot.orb_quests,
-               snapshot.sample.unwrap_or_else(|| "no sample".to_owned())
-            )),
-            Err(err) => Outcome::Reply(format!("debug: {err}")),
+         "debug" => {
+            match quest::snapshot().await {
+               Ok(snapshot) => {
+                  Outcome::Reply(format!(
+                     "scanned {}, tasks {}, runnable {}, enrolled {}, claimed {}, orb {}\n{}",
+                     snapshot.scanned,
+                     snapshot.with_tasks,
+                     snapshot.runnable,
+                     snapshot.enrolled,
+                     snapshot.claimed,
+                     snapshot.orb_quests,
+                     snapshot.sample.unwrap_or_else(|| "no sample".to_owned())
+                  ))
+               },
+               Err(err) => Outcome::Reply(format!("debug: {err}")),
+            }
+         },
+         "claim" => {
+            let ids = if target.trim().is_empty() {
+               None
+            } else {
+               let matches = resolve_quests(&target, true);
+               if matches.is_empty() {
+                  return Outcome::Reply(format!("No queued quest matches {}", target.trim()));
+               }
+               Some(matches.into_iter().map(|(id, _)| id).collect::<Vec<_>>())
+            };
+            let waiting = ACTIVE.with_borrow_mut(|active_list| {
+               let mut count = 0;
+               for active in active_list.iter_mut().filter(|active| {
+                  active.done
+                     && active.completed
+                     && !active.claimed
+                     && ids.as_ref().is_none_or(|ids| ids.contains(&active.id))
+               }) {
+                  active.claim_waiting = false;
+                  active.claim_after = 0;
+                  count += 1;
+               }
+               count
+            });
+            if waiting == 0 {
+               return Outcome::Reply("No completed quest is waiting to be claimed".to_owned());
+            }
+            claim_done(generation(), true, ids).await;
+            Outcome::Reply(format!(
+               "Claiming {waiting} quest{}",
+               if waiting == 1 { "" } else { "s" }
+            ))
          },
          "pause" => {
             if target.trim().is_empty() {
                return Outcome::Reply("usage: /orion pause <quest>".to_owned());
             }
-            let needle = target.trim().to_owned();
-            PAUSED.with_borrow_mut(|paused| paused.push(needle.clone()));
+            let matches = resolve_quests(&target, false);
+            if matches.is_empty() {
+               return Outcome::Reply(format!("No queued quest matches {}", target.trim()));
+            }
+            let ids = matches.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            PAUSED.with_borrow_mut(|paused| {
+               for id in &ids {
+                  if !paused.contains(id) {
+                     paused.push(id.clone());
+                  }
+               }
+            });
             ACTIVE.with_borrow_mut(|active_list| {
                for active in active_list {
-                  if !active.done
-                     && (active.id == needle
-                        || active
-                           .name
-                           .to_lowercase()
-                           .contains(&needle.to_lowercase()))
-                  {
+                  if ids.contains(&active.id) {
                      active.started = false;
                   }
                }
             });
             draw_panel();
-            Outcome::Reply(format!("Paused {}", target.trim()))
+            let names = matches
+               .iter()
+               .map(|(_, name)| name.as_str())
+               .collect::<Vec<_>>()
+               .join(", ");
+            Outcome::Reply(format!("Paused {names}"))
          },
          "resume" => {
             if target.trim().is_empty() {
                return Outcome::Reply("usage: /orion resume <quest>".to_owned());
             }
-            PAUSED.with_borrow_mut(|paused| {
-               paused.retain(|item| !target.to_lowercase().contains(&item.to_lowercase()));
-            });
+            let matches = resolve_quests(&target, false);
+            if matches.is_empty() {
+               return Outcome::Reply(format!("No queued quest matches {}", target.trim()));
+            }
+            let ids = matches.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            PAUSED.with_borrow_mut(|paused| paused.retain(|id| !ids.contains(id)));
             draw_panel();
-            Outcome::Reply(format!("Resumed {}", target.trim()))
+            let names = matches
+               .iter()
+               .map(|(_, name)| name.as_str())
+               .collect::<Vec<_>>()
+               .join(", ");
+            Outcome::Reply(format!("Resumed {names}"))
          },
-         _ => Outcome::Reply(
-            "usage: /orion start | stop | status | preview | debug | pause <quest> | resume <quest>"
-               .to_owned(),
-         ),
+         _ => {
+            Outcome::Reply(
+               "usage: /orion start | stop | status | preview | debug | claim [quest] | pause \
+                <quest> | resume <quest>"
+                  .to_owned(),
+            )
+         },
       }
    }
 

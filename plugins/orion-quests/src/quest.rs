@@ -3,21 +3,24 @@
 
 use std::cell::RefCell;
 
-use crate::sunbird::plugin::{
-   discord::{
-      get,
-      Response,
+use crate::{
+   sunbird::plugin::{
+      discord::{
+         Response,
+         get,
+      },
+      discord_write::WriteMethod,
+      host::current_user,
+      json::{
+         Kind as JsonKind,
+         Value,
+      },
    },
-   discord_write::WriteMethod,
-   host::current_user,
-   json::{
-      Kind as JsonKind,
-      Value,
+   traffic::{
+      Guard,
+      send_json,
+      send_once,
    },
-};
-use crate::traffic::{
-   send_json,
-   send_once,
 };
 
 thread_local! {
@@ -47,7 +50,8 @@ fn sample_config(name: &str, config: Option<&Value>) -> String {
             .map(|(key, task)| {
                format!(
                   "{key}:{}",
-                  task.get("target")
+                  task
+                     .get("target")
                      .and_then(|target| target.integer())
                      .unwrap_or(-1)
                )
@@ -87,19 +91,19 @@ pub enum Kind {
 /// A quest from `GET /quests/@me`, flattened to what the engine needs.
 #[derive(Clone, Debug)]
 pub struct Quest {
-   pub id:         String,
-   pub name:       String,
-   pub app_id:     Option<String>,
-   pub enrolled:   bool,
-   pub completed:  bool,
-   pub claimed:    bool,
-   pub orb:        i64,
+   pub id:        String,
+   pub name:      String,
+   pub app_id:    Option<String>,
+   pub enrolled:  bool,
+   pub completed: bool,
+   pub claimed:   bool,
+   pub orb:       i64,
    /// Every task key and target in `config.task_config_v2.tasks`.
-   pub tasks:      Vec<(String, i64)>,
+   pub tasks:     Vec<(String, i64)>,
    /// `user_status.progress[key].value` for every task the server reports.
-   pub progress:   Vec<(String, i64)>,
+   pub progress:  Vec<(String, i64)>,
    /// `traffic_metadata_sealed`, echoed back on enroll and claim.
-   pub sealed:     Option<String>,
+   pub sealed:    Option<String>,
 }
 
 /// What a task write credited.
@@ -115,16 +119,13 @@ pub struct Claim {
    pub claimed: bool,
    pub captcha: bool,
    pub message: Option<String>,
+   pub status:  u16,
 }
 
 /// Keys upstream refuses to automate: consoles, and the in-game achievement
 /// tracker. They have to be filtered before the generic `PLAY` rule, since
 /// `PLAY_ON_XBOX` and `PLAY_ON_PLAYSTATION` also start with `PLAY`.
-const BLOCKED: [&str; 3] = [
-   "PLAY_ON_XBOX",
-   "PLAY_ON_PLAYSTATION",
-   "ACHIEVEMENT_IN_GAME",
-];
+const BLOCKED: [&str; 3] = ["PLAY_ON_XBOX", "PLAY_ON_PLAYSTATION", "ACHIEVEMENT_IN_GAME"];
 
 fn non_null(value: &Value) -> bool {
    !matches!(value.kind(), JsonKind::Null)
@@ -241,7 +242,8 @@ fn parse_quest(value: &Value) -> Option<Quest> {
             .entries()
             .into_iter()
             .filter_map(|(key, task)| {
-               task.get("value")
+               task
+                  .get("value")
                   .and_then(|value| value.integer())
                   .map(|value| (key, value))
             })
@@ -284,11 +286,16 @@ async fn list() -> Result<Vec<Quest>, String> {
       .ok_or_else(|| "GET /quests/@me returned a body that is not JSON".to_owned())?;
    FIRST_CONFIG.with_borrow_mut(|sample| *sample = None);
    // `{ "quests": [...] }` is the documented shape; a bare array is accepted
-   // in case the endpoint is ever served that way.
-   let items = root
-      .get("quests")
-      .map(|quests| quests.items())
-      .unwrap_or_else(|| root.items());
+   // in case the endpoint is ever served that way. Any other shape is an
+   // error: treating it as empty would drop every queued quest.
+   let items = match root.get("quests") {
+      Some(quests) if quests.kind() == JsonKind::Array => quests.items(),
+      Some(_) => {
+         return Err("GET /quests/@me returned a non-array quests field".to_owned());
+      },
+      None if root.kind() == JsonKind::Array => root.items(),
+      None => return Err("GET /quests/@me returned no quest list".to_owned()),
+   };
    Ok(items.iter().filter_map(parse_quest).collect())
 }
 
@@ -302,7 +309,10 @@ pub async fn snapshot() -> Result<Snapshot, String> {
    let quests = list().await?;
    Ok(Snapshot {
       scanned:    quests.len(),
-      with_tasks: quests.iter().filter(|quest| !quest.tasks.is_empty()).count(),
+      with_tasks: quests
+         .iter()
+         .filter(|quest| !quest.tasks.is_empty())
+         .count(),
       runnable:   quests.iter().filter(|quest| pick(quest).is_some()).count(),
       enrolled:   quests.iter().filter(|quest| quest.enrolled).count(),
       claimed:    quests.iter().filter(|quest| quest.claimed).count(),
@@ -341,24 +351,12 @@ pub fn pick(quest: &Quest) -> Option<Task> {
    )
    .or_else(|| candidate(&tasks, |key| key == "PLAY_ACTIVITY", Kind::Activity))
    .or_else(|| candidate(&tasks, |key| key == "WATCH_VIDEO", Kind::Video))
-   .or_else(|| {
-      candidate(
-         &tasks,
-         |key| key == "WATCH_VIDEO_ON_MOBILE",
-         Kind::Video,
-      )
-   })
+   .or_else(|| candidate(&tasks, |key| key == "WATCH_VIDEO_ON_MOBILE", Kind::Video))
    .or_else(|| candidate(&tasks, |key| key.contains("VIDEO"), Kind::Video))
-   .or_else(|| {
-      candidate(&tasks, |key| key == "PLAY_ON_DESKTOP", Kind::Game)
-   })
+   .or_else(|| candidate(&tasks, |key| key == "PLAY_ON_DESKTOP", Kind::Game))
    .or_else(|| candidate(&tasks, |key| key.starts_with("PLAY"), Kind::Game))
-   .or_else(|| {
-      candidate(&tasks, |key| key.starts_with("STREAM"), Kind::Stream)
-   })
-   .or_else(|| {
-      candidate(&tasks, |key| key.contains("ACTIVITY"), Kind::Activity)
-   })
+   .or_else(|| candidate(&tasks, |key| key.starts_with("STREAM"), Kind::Stream))
+   .or_else(|| candidate(&tasks, |key| key.contains("ACTIVITY"), Kind::Activity))
    .or_else(|| {
       quest
          .tasks
@@ -383,7 +381,7 @@ fn sealed_json(sealed: Option<&str>) -> String {
 }
 
 /// JSON-escapes `"`, `\` and control characters, then wraps the text in quotes.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
    let mut out = String::with_capacity(text.len() + 2);
    out.push('"');
    for ch in text.chars() {
@@ -408,9 +406,12 @@ fn quoted(text: &str) -> String {
 /// Accepts `quest`; the response is what the caller classifies. Enrollment
 /// uses one try so a rate limit never stalls the scan, and the caller sets a
 /// cooldown from Discord's `retry_after`. With `verbose`, each phase is logged.
-pub async fn enroll(quest: &Quest, verbose: bool) -> Result<Response, String> {
+pub async fn enroll(quest: &Quest, verbose: bool, run: u64) -> Result<Response, String> {
    let body = format!(
-      "{{\"location\":11,\"is_targeted\":false,\"metadata_sealed\":null,\"traffic_metadata_sealed\":{}}}",
+      concat!(
+         "{{\"location\":11,\"is_targeted\":false,\"metadata_sealed\":null,",
+         "\"traffic_metadata_sealed\":{}}}"
+      ),
       sealed_json(quest.sealed.as_deref())
    );
    if verbose {
@@ -424,6 +425,7 @@ pub async fn enroll(quest: &Quest, verbose: bool) -> Result<Response, String> {
       WriteMethod::Post,
       &format!("/quests/{}/enroll", quest.id),
       Some(body),
+      Guard::run(run),
    )
    .await?;
    if verbose {
@@ -465,19 +467,19 @@ fn parse_progress(response: &Response, key: &str, fallbacks: &[&str]) -> Progres
 }
 
 /// Posts video progress. `timestamp` is seconds into the video.
-pub async fn video(id: &str, key: &str, timestamp: f64) -> Result<Progress, String> {
+pub async fn video(id: &str, key: &str, timestamp: f64, run: u64) -> Result<Progress, String> {
    let body = format!("{{\"timestamp\":{timestamp:.6}}}");
    let response = send_json(
       WriteMethod::Post,
       &format!("/quests/{id}/video-progress"),
       Some(body),
+      Guard::run(run),
    )
    .await?;
-   Ok(parse_progress(
-      &response,
-      key,
-      &["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"],
-   ))
+   Ok(parse_progress(&response, key, &[
+      "WATCH_VIDEO",
+      "WATCH_VIDEO_ON_MOBILE",
+   ]))
 }
 
 /// Posts one activity or achievement heartbeat.
@@ -487,6 +489,7 @@ pub async fn heartbeat(
    stream_key: &str,
    app_id: Option<&str>,
    terminal: bool,
+   run: u64,
 ) -> Result<Progress, String> {
    let body = format!(
       "{{\"stream_key\":{},\"application_id\":{},\"terminal\":{terminal}}}",
@@ -497,13 +500,13 @@ pub async fn heartbeat(
       WriteMethod::Post,
       &format!("/quests/{id}/heartbeat"),
       Some(body),
+      Guard::run(run),
    )
    .await?;
-   Ok(parse_progress(
-      &response,
-      key,
-      &["PLAY_ACTIVITY", "ACHIEVEMENT_IN_ACTIVITY"],
-   ))
+   Ok(parse_progress(&response, key, &[
+      "PLAY_ACTIVITY",
+      "ACHIEVEMENT_IN_ACTIVITY",
+   ]))
 }
 
 fn parse_claim(response: &Response) -> Claim {
@@ -512,6 +515,7 @@ fn parse_claim(response: &Response) -> Claim {
          claimed: false,
          captcha: false,
          message: None,
+         status:  response.status,
       };
    };
    let claimed = body
@@ -531,19 +535,22 @@ fn parse_claim(response: &Response) -> Claim {
       claimed,
       captcha,
       message,
+      status: response.status,
    }
 }
 
 /// Claims the reward.
-pub async fn claim(quest: &Quest) -> Result<Claim, String> {
+pub async fn claim(quest: &Quest, run: u64) -> Result<Claim, String> {
    let body = format!(
-      "{{\"platform\":0,\"location\":11,\"is_targeted\":false,\"metadata_sealed\":null,\"traffic_metadata_sealed\":{}}}",
+      "{{\"platform\":0,\"location\":11,\"is_targeted\":false,\"metadata_sealed\":null,\"\
+       traffic_metadata_sealed\":{}}}",
       sealed_json(quest.sealed.as_deref())
    );
    let response = send_json(
       WriteMethod::Post,
       &format!("/quests/{}/claim-reward", quest.id),
       Some(body),
+      Guard::run(run),
    )
    .await?;
    Ok(parse_claim(&response))
@@ -552,9 +559,7 @@ pub async fn claim(quest: &Quest) -> Result<Claim, String> {
 fn channel_id(channels: &[Value], wanted: i64) -> Option<String> {
    channels
       .iter()
-      .find(|channel| {
-         channel.get("type").and_then(|kind| kind.integer()) == Some(wanted)
-      })
+      .find(|channel| channel.get("type").and_then(|kind| kind.integer()) == Some(wanted))
       .and_then(|channel| channel.get("id").and_then(|id| id_text(&id)))
 }
 

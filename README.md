@@ -53,11 +53,11 @@ On mobile, remove the Sunbird app as you would any other app.
 
 ## Plugins
 
-Plugins are how Sunbird changes Discord. Each one is a small TypeScript bundle that Sunbird runs in QuickJS with a typed `phoenix` object. A plugin can watch or change events as Discord handles them, add UI inside Discord, keep its own settings and data, and, only with permission, talk to Discord or the web.
+Plugins are how Sunbird changes Discord, in two formats. Most are small TypeScript bundles that Sunbird runs in QuickJS with a typed `phoenix` object. Others are Rust WebAssembly components built against the WIT API in [`wit/`](wit/), which run in the host with the same settings, UI, and grants model. Either kind can watch or change events as Discord handles them, add UI inside Discord, keep its own settings and data, and, only with permission, talk to Discord or the web.
 
-Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs bundled plugins from [assets.sunbird.tools](https://assets.sunbird.tools/). You can also install a plugin from a local `.js` file or an HTTPS link to one, including a GitHub file or a gist. TypeScript sources need to be bundled to JavaScript first.
+Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs bundled plugins from [assets.sunbird.tools](https://assets.sunbird.tools/). You can also install a plugin from a local `.js` file or an HTTPS link to one, including a GitHub file or a gist. TypeScript sources need to be bundled to JavaScript first; Rust sources need `plugin-pack`.
 
-The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts)) and publishes them to the same site, so installed copies can update in place.
+Both formats live in [`plugins/`](plugins/). CI bundles the QuickJS plugins with esbuild ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts)) and packs the WebAssembly ones with `plugin-pack`, then publishes both to the same site, so installed copies can update in place.
 
 <details>
 <summary>Bundled plugins</summary>

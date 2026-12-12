@@ -74,6 +74,7 @@
 !plugins/Cargo.lock
 !plugins/Cargo.toml
 !plugins/*/Cargo.toml
+!plugins/*/LICENSE
 !plugins/*/manifest.ts
 !plugins/*/src/
 !plugins/*/src/**/
